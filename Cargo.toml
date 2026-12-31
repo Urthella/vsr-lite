@@ -1,0 +1,11 @@
+[package]
+name = "vsr-lite"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Viewstamped Replication Revisited, with a switch for each defect of the paper and a search that finds the schedule in which it loses data"
+repository = "https://github.com/Urthella/vsr-lite"
+
+# The tests search through many schedules.
+[profile.dev]
+opt-level = 2
