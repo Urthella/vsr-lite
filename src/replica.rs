@@ -6,7 +6,8 @@ use std::fmt;
 pub type Op = u8;
 
 /// Where the paper is wrong or leaves something open. `false` is the repaired protocol. The names are
-/// ours; the defects are those that Jack Vanlightly describes, except `any_new_state`, which is close to one.
+/// ours; the defects are those that Jack Vanlightly describes, except `any_new_state`, which is close to one,
+/// and `forget_view`, which is from Michael, Ports, Sharma and Szekeres (2017).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Defects {
     /// A replica that learns of a later view removes the operations after its commit number from its
@@ -22,6 +23,9 @@ pub struct Defects {
     pub commit_backwards: bool,
     /// A new primary counts DoViewChange messages of earlier views. Repaired: only of this view.
     pub old_votes: bool,
+    /// A replica that lost everything takes part again in the latest view that the others know, even if
+    /// it promised to leave that view. Repaired: it writes the promise to disk before it makes it.
+    pub forget_view: bool,
 }
 
 impl Defects {
@@ -33,6 +37,7 @@ impl Defects {
         any_new_state: true,
         commit_backwards: true,
         old_votes: true,
+        forget_view: true,
     };
 
     /// The repaired protocol with one defect back in it, by name.
@@ -45,14 +50,15 @@ impl Defects {
             "any_new_state" => &mut p.any_new_state,
             "commit_backwards" => &mut p.commit_backwards,
             "old_votes" => &mut p.old_votes,
+            "forget_view" => &mut p.forget_view,
             _ => return None,
         } = true;
         Some(p)
     }
 }
 
-pub const NAMES: [&str; 6] =
-    ["truncate_first", "view_first", "any_start_view", "any_new_state", "commit_backwards", "old_votes"];
+pub const NAMES: [&str; 7] =
+    ["truncate_first", "view_first", "any_start_view", "any_new_state", "commit_backwards", "old_votes", "forget_view"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -63,6 +69,8 @@ pub enum Status {
         view: u8,
         after: usize,
     },
+    /// Lost everything but its disk, and waits for the others to say what happened.
+    Recovering,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,6 +106,15 @@ pub enum Body {
         ops: Vec<Op>,
         commit: usize,
     },
+    /// The sender crashed for the `crash`th time.
+    Recovery {
+        crash: u8,
+    },
+    /// The log and the commit number, if the sender is the primary.
+    RecoveryResponse {
+        crash: u8,
+        state: Option<(Vec<Op>, usize)>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +141,11 @@ impl fmt::Display for Msg {
             Body::NewState { after, ops, commit } => {
                 write!(f, "NewState with {ops:?} after {after}, {commit} committed")
             }
+            Body::Recovery { crash } => write!(f, "Recovery after crash {crash}"),
+            Body::RecoveryResponse { crash, state: None } => write!(f, "RecoveryResponse for crash {crash}"),
+            Body::RecoveryResponse { crash, state: Some((log, commit)) } => {
+                write!(f, "RecoveryResponse for crash {crash} with log {log:?}, {commit} committed")
+            }
         }
     }
 }
@@ -135,6 +157,14 @@ struct Vote {
     log: Vec<Op>,
     last_normal: u8,
     commit: usize,
+}
+
+#[derive(Clone, Debug)]
+struct Answer {
+    from: usize,
+    view: u8,
+    /// Of the primary.
+    state: Option<(Vec<Op>, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -153,6 +183,12 @@ pub struct Replica {
     acked: Vec<usize>,
     view_changes: Vec<bool>,
     votes: Vec<Vote>,
+    /// How often it crashed. This is on disk.
+    pub crash: u8,
+    /// The last view that it started to change to. This is on disk.
+    promised: u8,
+    /// To the last Recovery.
+    answers: Vec<Answer>,
 }
 
 impl Replica {
@@ -170,6 +206,9 @@ impl Replica {
             acked: vec![0; n],
             view_changes: vec![false; n],
             votes: vec![],
+            crash: 0,
+            promised: 0,
+            answers: vec![],
         }
     }
 
@@ -188,10 +227,28 @@ impl Replica {
 
     /// Nothing was heard of the primary for too long.
     pub fn timeout(&mut self, out: &mut Vec<Msg>) {
-        self.change_view(self.view + 1, out);
+        if self.status != Status::Recovering {
+            self.change_view(self.view + 1, out);
+        }
+    }
+
+    /// Loses all but the disk, starts again, and asks the others.
+    pub fn restart(&mut self, out: &mut Vec<Msg>) {
+        let (crash, promised) = (self.crash + 1, self.promised);
+        let new = Replica::new(self.id, self.n, self.defects);
+        *self = Replica { status: Status::Recovering, crash, promised, ..new };
+        self.to_others(Body::Recovery { crash }, out);
     }
 
     pub fn receive(&mut self, m: &Msg, out: &mut Vec<Msg>) {
+        if self.status == Status::Recovering {
+            if let Body::RecoveryResponse { crash, state } = &m.body
+                && *crash == self.crash
+            {
+                self.answer(Answer { from: m.from, view: m.view, state: state.clone() });
+            }
+            return;
+        }
         match &m.body {
             Body::Prepare { op, n, commit } => {
                 if !self.follows(m, *n - 1, out) {
@@ -263,6 +320,13 @@ impl Replica {
                     self.send(self.primary(m.view), Body::PrepareOk { n: self.log.len() }, out);
                 }
             }
+            Body::Recovery { crash } => {
+                if self.status == Status::Normal {
+                    let state = self.is_primary().then(|| (self.log.clone(), self.commit));
+                    self.send(m.from, Body::RecoveryResponse { crash: *crash, state }, out);
+                }
+            }
+            Body::RecoveryResponse { .. } => {}
         }
     }
 
@@ -327,12 +391,30 @@ impl Replica {
 
     fn change_view(&mut self, view: u8, out: &mut Vec<Msg>) {
         self.view = view;
+        self.promised = view;
         self.status = Status::ViewChange;
         self.view_changes.fill(false);
         if !self.defects.old_votes {
             self.votes.clear();
         }
         self.to_others(Body::StartViewChange, out);
+    }
+
+    /// Goes on in the latest view of a majority, once that view's primary is among them.
+    fn answer(&mut self, answer: Answer) {
+        self.answers.retain(|a| a.from != answer.from);
+        self.answers.push(answer);
+        let view = self.answers.iter().map(|a| a.view).max().unwrap();
+        let state = self.answers.iter().find(|a| a.view == view && a.state.is_some()).and_then(|a| a.state.clone());
+        let kept = self.defects.forget_view || view >= self.promised;
+        if let Some((log, commit)) = state
+            && self.answers.len() > self.f()
+            && kept
+        {
+            self.answers.clear();
+            self.log = log;
+            self.enter(view, commit);
+        }
     }
 
     fn count_view_change(&mut self, from: usize, out: &mut Vec<Msg>) {
