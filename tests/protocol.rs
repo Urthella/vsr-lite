@@ -1,5 +1,5 @@
 use vsr_lite::replica::{Body, Defects, Msg, Replica, Status};
-use vsr_lite::sim::{Step, World};
+use vsr_lite::sim::{Step, Violation, World, replay, shrink, two_forget};
 
 /// Delivers everything that was sent until nothing new comes, except to and from `down`.
 fn settle(w: &mut World, down: &[usize]) {
@@ -162,4 +162,91 @@ fn a_replica_that_missed_messages_asks_for_them() {
     w.step(&Step::Request(0, 2));
     settle(&mut w, &[]);
     assert_eq!(w.replicas[2].executed, [1, 2]);
+}
+
+#[test]
+fn a_promise_that_is_not_on_disk_loses_an_operation() {
+    let forget = Defects::with("forget_view").unwrap();
+    let steps = two_forget();
+    assert_eq!(replay(&steps, forget, 3), Some(Violation::Lost { op: 1, view: 1 }));
+    assert_eq!(replay(&steps, Defects::default(), 3), None);
+    assert_eq!(shrink(steps.clone(), forget, 3), steps, "every step is needed");
+}
+
+/// It promised to go to view 1. It does not come back before the others are there.
+#[test]
+fn a_replica_keeps_its_promise_after_a_crash() {
+    let mut w = world(3);
+    w.step(&Step::Timeout(2));
+    let promise = w.sent.clone();
+    w.sent.clear();
+    w.step(&Step::Crash(2));
+    settle(&mut w, &[]);
+    assert_eq!(w.replicas[2].status, Status::Recovering);
+    w.sent.extend(promise);
+    settle(&mut w, &[]);
+    w.step(&Step::Crash(2));
+    settle(&mut w, &[]);
+    assert_eq!((w.replicas[2].view, w.replicas[2].status), (1, Status::Normal));
+}
+
+#[test]
+fn a_replica_that_crashed_gets_everything_back() {
+    let mut w = world(3);
+    w.step(&Step::Request(0, 1));
+    settle(&mut w, &[]);
+    w.step(&Step::Crash(2));
+    assert!(w.replicas[2].executed.is_empty());
+    w.step(&Step::Crash(1)); // Not while 2 knows nothing.
+    assert_eq!(w.replicas[1].status, Status::Normal);
+    w.step(&Step::Request(0, 2));
+    settle(&mut w, &[]);
+    assert_eq!((w.replicas[2].status, &w.replicas[2].executed), (Status::Normal, &vec![1, 2]));
+}
+
+/// A primary that crashed cannot answer for its own view, so the others have to start a new one.
+#[test]
+fn a_primary_that_crashed_comes_back_in_the_next_view() {
+    let mut w = world(3);
+    w.step(&Step::Request(0, 1));
+    settle(&mut w, &[]);
+    w.step(&Step::Crash(0));
+    settle(&mut w, &[]);
+    assert_eq!(w.replicas[0].status, Status::Recovering);
+    w.step(&Step::Timeout(1));
+    settle(&mut w, &[0]);
+    w.step(&Step::Crash(0));
+    settle(&mut w, &[]);
+    assert_eq!((w.replicas[0].view, w.replicas[0].status, &w.replicas[0].executed), (1, Status::Normal, &vec![1]));
+}
+
+#[test]
+fn a_recovery_answer_that_comes_twice_counts_once() {
+    let mut r = Replica::new(2, 3, Defects::default());
+    r.restart(&mut vec![]);
+    let of_primary = Body::RecoveryResponse { crash: 1, state: Some((vec![1], 1)) };
+    hear(&mut r, 0, 0, of_primary.clone());
+    hear(&mut r, 0, 0, of_primary);
+    assert_eq!(r.status, Status::Recovering);
+    hear(&mut r, 1, 0, Body::RecoveryResponse { crash: 1, state: None });
+    assert_eq!((r.status, &r.executed), (Status::Normal, &vec![1]));
+}
+
+#[test]
+fn a_replica_that_changes_the_view_does_not_answer_a_recovery() {
+    let mut r = Replica::new(1, 3, Defects::default());
+    assert_eq!(hear(&mut r, 2, 0, Body::Recovery { crash: 1 }).len(), 1);
+    r.timeout(&mut vec![]);
+    assert_eq!(hear(&mut r, 2, 0, Body::Recovery { crash: 1 }), []);
+}
+
+/// The old view commits after the new one has begun: that is a loss too.
+#[test]
+fn a_loss_is_seen_when_the_last_acknowledgement_comes_late() {
+    let mut steps = two_forget();
+    let acknowledgement = steps.remove(14);
+    steps.push(acknowledgement);
+    let forget = Defects::with("forget_view").unwrap();
+    assert_eq!(replay(&steps, forget, 3), Some(Violation::Lost { op: 1, view: 1 }));
+    assert_eq!(replay(&steps, Defects::default(), 3), None);
 }

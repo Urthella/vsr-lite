@@ -1,5 +1,5 @@
-use vsr_lite::replica::{Defects, NAMES};
-use vsr_lite::sim::{Bounds, SMALL, Violation, replay, search, shortest, walk};
+use vsr_lite::replica::{Defects, NAMES, Status};
+use vsr_lite::sim::{Bounds, CRASHES, SMALL, Step, Violation, replay, search, shortest, walk};
 
 #[test]
 fn the_repaired_protocol_keeps_its_promises() {
@@ -10,6 +10,18 @@ fn the_repaired_protocol_keeps_its_promises() {
 fn also_with_five_replicas() {
     let five = Bounds { replicas: 5, steps: 160, ..SMALL };
     assert_eq!(search(50_000, Defects::default(), five), []);
+}
+
+#[test]
+fn also_with_crashes() {
+    assert_eq!(search(300_000, Defects::default(), CRASHES), []);
+    let back = (0..10_000).filter(|&seed| {
+        let (steps, _, w) = walk(seed, Defects::default(), CRASHES);
+        let crashed = |id| steps.contains(&Step::Crash(id));
+        w.replicas.iter().any(|r| r.status == Status::Normal && !r.executed.is_empty() && crashed(r.id))
+    });
+    let back = back.count();
+    assert!(back > 1_000, "{back} schedules in which a replica comes back and executes");
 }
 
 /// A search in which nothing happens finds nothing either.
@@ -31,14 +43,18 @@ fn the_schedules_are_eventful() {
 /// harmless without it.
 #[test]
 fn every_defect_breaks_a_promise_by_itself() {
-    for defect in NAMES {
+    for defect in &NAMES[..6] {
         let defects = Defects::with(defect).unwrap();
         let found = search(200_000, defects, SMALL);
         let steps = shortest(&found, 20, defects, SMALL).unwrap_or_else(|| panic!("nothing found for {defect}"));
         let violation = replay(&steps, defects, 3).unwrap();
         assert!(steps.len() < 30, "{defect}: {} steps", steps.len());
         assert_eq!(replay(&steps, Defects::default(), 3), None, "{defect}");
-        assert_eq!(defect == "commit_backwards", matches!(violation, Violation::Twice { .. }), "{defect}: {violation}");
+        assert_eq!(
+            *defect == "commit_backwards",
+            matches!(violation, Violation::Twice { .. }),
+            "{defect}: {violation}"
+        );
         for i in 0..steps.len() {
             let fewer = [&steps[..i], &steps[i + 1..]].concat();
             assert_eq!(replay(&fewer, defects, 3), None, "{defect}: step {} is not needed", i + 1);
